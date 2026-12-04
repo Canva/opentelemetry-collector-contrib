@@ -1401,3 +1401,171 @@ func TestConsumeTracesByID_NoConsumeWGLeakOnResolveError(t *testing.T) {
 	require.True(t, waitGroupReturns(&good.consumeWG, time.Second),
 		"consumeWG leaked on resolve error: Shutdown's Wait() would hang")
 }
+
+func TestResourceKeysBasedRoutingIdentifiers(t *testing.T) {
+	traceID := pcommon.TraceID([16]byte{1, 2, 3, 4})
+	keys := []string{"resource.key_1", "resource.key_2"}
+
+	for _, tt := range []struct {
+		desc     string
+		attrs    map[string]any
+		expected map[string]bool
+	}{
+		{
+			desc:     "first configured key wins when several are present",
+			attrs:    map[string]any{"resource.key_1": "val-1", "resource.key_2": "val-2"},
+			expected: map[string]bool{"val-1": true},
+		},
+		{
+			desc:     "later key is used when earlier ones are absent",
+			attrs:    map[string]any{"resource.key_2": "val-2"},
+			expected: map[string]bool{"val-2": true},
+		},
+		{
+			desc:     "non-string value is stringified",
+			attrs:    map[string]any{"resource.key_1": int64(42)},
+			expected: map[string]bool{"42": true},
+		},
+		{
+			desc:     "trace ID is used when no key is present",
+			attrs:    map[string]any{"unrelated": "value"},
+			expected: map[string]bool{string(traceID[:]): true},
+		},
+	} {
+		t.Run(tt.desc, func(t *testing.T) {
+			te := &traceExporterImp{routingKey: resourceKeysRouting, routingResourceKeys: keys}
+			batch := ptrace.NewTraces()
+			appendResourceSpan(t, batch, tt.attrs, traceID)
+
+			res, err := te.routingIdentifiersFromResourceKeys(batch)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, res)
+		})
+	}
+}
+
+func TestResourceKeysBasedRoutingIdentifiersEmptyBatch(t *testing.T) {
+	te := &traceExporterImp{routingKey: resourceKeysRouting, routingResourceKeys: []string{"resource.key_1"}}
+
+	_, err := te.routingIdentifiersFromResourceKeys(ptrace.NewTraces())
+	require.EqualError(t, err, "empty resource spans")
+}
+
+func TestNewTracesExporterResourceKeys(t *testing.T) {
+	for _, routingKey := range []string{resourceRoutingStr, resourceKeysRoutingStr} {
+		t.Run(routingKey, func(t *testing.T) {
+			cfg := simpleConfig()
+			cfg.RoutingKey = routingKey
+			cfg.ResourceKeys = []string{"resource.key_1"}
+
+			p, err := newTracesExporter(exportertest.NewNopSettings(metadata.Type), cfg)
+			require.NoError(t, err)
+			assert.Equal(t, resourceKeysRouting, p.routingKey)
+			assert.Equal(t, []string{"resource.key_1"}, p.routingResourceKeys)
+		})
+
+		t.Run(routingKey+" without resource_keys", func(t *testing.T) {
+			cfg := simpleConfig()
+			cfg.RoutingKey = routingKey
+
+			_, err := newTracesExporter(exportertest.NewNopSettings(metadata.Type), cfg)
+			require.EqualError(t, err, fmt.Sprintf("resource_keys must be specified when routing_key is %q for traces", routingKey))
+		})
+	}
+}
+
+// TestConsumeTracesResourceKeys verifies that spans sharing a resource key value land on one
+// backend whatever their trace ID, that spans without any key are still delivered, and that no
+// span is lost or duplicated.
+func TestConsumeTracesResourceKeys(t *testing.T) {
+	ts, tb := getTelemetryAssets(t)
+
+	// ConsumeTraces runs the export loop synchronously, so no locking is needed here.
+	received := map[string]ptrace.Traces{}
+	componentFactory := func(_ context.Context, endpoint string) (component.Component, error) {
+		te := &mockTracesExporter{Component: mockComponent{}}
+		te.ConsumeTracesFn = func(_ context.Context, td ptrace.Traces) error {
+			got, ok := received[endpoint]
+			if !ok {
+				got = ptrace.NewTraces()
+				received[endpoint] = got
+			}
+			td.ResourceSpans().MoveAndAppendTo(got.ResourceSpans())
+			return nil
+		}
+		return te, nil
+	}
+
+	endpoints := []string{"endpoint-1", "endpoint-2", "endpoint-3"}
+	cfg := &Config{
+		Resolver: ResolverSettings{
+			Static: configoptional.Some(StaticResolver{Hostnames: endpoints}),
+		},
+		RoutingKey:   resourceRoutingStr,
+		ResourceKeys: []string{"user.id", "device.id"},
+	}
+
+	lb, err := newLoadBalancer(ts.Logger, cfg, componentFactory, tb)
+	require.NoError(t, err)
+
+	p, err := newTracesExporter(ts, cfg)
+	require.NoError(t, err)
+	require.Equal(t, resourceKeysRouting, p.routingKey)
+
+	lb.addMissingExporters(t.Context(), endpoints)
+	lb.res = &mockResolver{
+		triggerCallbacks: true,
+		onResolve: func(context.Context) ([]string, error) {
+			return endpoints, nil
+		},
+	}
+	p.loadBalancer = lb
+
+	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
+	defer func() {
+		require.NoError(t, p.Shutdown(t.Context()))
+	}()
+
+	const tracesPerGroup = 20
+	td := ptrace.NewTraces()
+	for i := range tracesPerGroup {
+		appendResourceSpan(t, td, map[string]any{"user.id": "user-a", "device.id": fmt.Sprintf("device-%d", i)}, pcommon.TraceID([16]byte{1, byte(i)}))
+		appendResourceSpan(t, td, map[string]any{"device.id": "device-b"}, pcommon.TraceID([16]byte{2, byte(i)}))
+		appendResourceSpan(t, td, map[string]any{"unrelated": "value"}, pcommon.TraceID([16]byte{3, byte(i)}))
+	}
+
+	require.NoError(t, p.ConsumeTraces(t.Context(), td))
+
+	endpointsByGroup := map[string]map[string]bool{}
+	spanCount := 0
+	for endpoint, got := range received {
+		for i := 0; i < got.ResourceSpans().Len(); i++ {
+			rs := got.ResourceSpans().At(i)
+			group := "keyless"
+			if v, ok := rs.Resource().Attributes().Get("user.id"); ok {
+				group = v.Str()
+			} else if v, ok := rs.Resource().Attributes().Get("device.id"); ok {
+				group = v.Str()
+			}
+			if endpointsByGroup[group] == nil {
+				endpointsByGroup[group] = map[string]bool{}
+			}
+			endpointsByGroup[group][endpoint] = true
+			for j := 0; j < rs.ScopeSpans().Len(); j++ {
+				spanCount += rs.ScopeSpans().At(j).Spans().Len()
+			}
+		}
+	}
+
+	assert.Equal(t, 3*tracesPerGroup, spanCount, "spans were lost or duplicated")
+	assert.Len(t, endpointsByGroup["user-a"], 1, "user.id must win over device.id and pin the user to one backend")
+	assert.Len(t, endpointsByGroup["device-b"], 1, "device.id must pin the device to one backend when user.id is absent")
+	assert.Greater(t, len(endpointsByGroup["keyless"]), 1, "spans without a key must spread by trace ID")
+}
+
+func appendResourceSpan(t *testing.T, td ptrace.Traces, attrs map[string]any, traceID pcommon.TraceID) {
+	t.Helper()
+	rs := td.ResourceSpans().AppendEmpty()
+	require.NoError(t, rs.Resource().Attributes().FromRaw(attrs))
+	rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty().SetTraceID(traceID)
+}

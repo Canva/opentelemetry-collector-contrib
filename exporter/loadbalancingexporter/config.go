@@ -24,16 +24,18 @@ const (
 	streamIDRouting
 	attrRouting
 	randomnessRouting
+	resourceKeysRouting
 )
 
 const (
-	svcRoutingStr        = "service"
-	traceIDRoutingStr    = "traceID"
-	metricNameRoutingStr = "metric"
-	resourceRoutingStr   = "resource"
-	streamIDRoutingStr   = "streamID"
-	attrRoutingStr       = "attributes"
-	randomnessRoutingStr = "randomness"
+	svcRoutingStr          = "service"
+	traceIDRoutingStr      = "traceID"
+	metricNameRoutingStr   = "metric"
+	resourceRoutingStr     = "resource"
+	streamIDRoutingStr     = "streamID"
+	attrRoutingStr         = "attributes"
+	resourceKeysRoutingStr = "resource_keys"
+	randomnessRoutingStr   = "randomness"
 )
 
 // Config defines configuration for the exporter.
@@ -58,6 +60,11 @@ type Config struct {
 	// Keys are encoded as "name=value|name=value|" in the order configured. Missing attributes are encoded as "name=|".
 	// Non-string values are deterministically stringified.
 	RoutingAttributes []string `mapstructure:"routing_attributes"`
+
+	// ResourceKeys lists the resource attributes used to route traces when routing_key is "resource" or "resource_keys".
+	// The value of the first key present on a span's resource is the routing identifier. Spans whose resource has
+	// none of the keys are routed by trace ID.
+	ResourceKeys []string `mapstructure:"resource_keys"`
 }
 
 // Validate checks if the exporter configuration is valid.
@@ -69,6 +76,15 @@ func (c *Config) Validate() error {
 
 	if c.RoutingKey != attrRoutingStr && len(c.RoutingAttributes) > 0 {
 		return fmt.Errorf("routing_attributes can only be used when routing_key is %q; got %q. Remove routing_attributes or set routing_key to %q", attrRoutingStr, c.RoutingKey, attrRoutingStr)
+	}
+
+	if c.RoutingKey == resourceKeysRoutingStr && len(c.ResourceKeys) == 0 {
+		return fmt.Errorf("resource_keys must be specified when routing_key is %q", resourceKeysRoutingStr)
+	}
+
+	// routing_key=resource without resource_keys stays valid, since logs and metrics route on all resource attributes.
+	if c.RoutingKey != resourceKeysRoutingStr && c.RoutingKey != resourceRoutingStr && len(c.ResourceKeys) > 0 {
+		return fmt.Errorf("resource_keys can only be used when routing_key is %q or %q; got %q", resourceRoutingStr, resourceKeysRoutingStr, c.RoutingKey)
 	}
 
 	return nil

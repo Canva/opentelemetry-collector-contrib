@@ -84,6 +84,34 @@ func TestConfigValidate(t *testing.T) {
 				attrRoutingStr,
 			),
 		},
+		{
+			name: "resource_keys routing requires resource keys",
+			cfg: Config{
+				RoutingKey: resourceKeysRoutingStr,
+			},
+			expectedErr: fmt.Sprintf("resource_keys must be specified when routing_key is %q", resourceKeysRoutingStr),
+		},
+		{
+			name: "resource routing with resource keys is valid",
+			cfg: Config{
+				RoutingKey:   resourceRoutingStr,
+				ResourceKeys: []string{"user.id"},
+			},
+		},
+		{
+			name: "resource routing without resource keys is valid for logs and metrics",
+			cfg: Config{
+				RoutingKey: resourceRoutingStr,
+			},
+		},
+		{
+			name: "resource keys with another routing key is invalid",
+			cfg: Config{
+				RoutingKey:   svcRoutingStr,
+				ResourceKeys: []string{"user.id"},
+			},
+			expectedErr: fmt.Sprintf("resource_keys can only be used when routing_key is %q or %q; got %q", resourceRoutingStr, resourceKeysRoutingStr, svcRoutingStr),
+		},
 	}
 
 	for _, tt := range tests {
