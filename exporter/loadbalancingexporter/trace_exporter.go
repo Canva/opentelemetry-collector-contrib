@@ -36,9 +36,10 @@ var _ exporter.Traces = (*traceExporterImp)(nil)
 type exporterTraces map[*wrappedExporter]ptrace.Traces
 
 type traceExporterImp struct {
-	loadBalancer *loadBalancer
-	routingKey   routingKey
-	routingAttrs []string
+	loadBalancer        *loadBalancer
+	routingKey          routingKey
+	routingAttrs        []string
+	routingResourceKeys []string
 
 	logger     *zap.Logger
 	stopped    bool
@@ -81,6 +82,12 @@ func newTracesExporter(params exporter.Settings, cfg component.Config) (*traceEx
 		traceExporter.routingAttrs = cfg.(*Config).RoutingAttributes
 	case randomnessRoutingStr:
 		traceExporter.routingKey = randomnessRouting
+	case resourceKeysRoutingStr, resourceRoutingStr:
+		if len(cfg.(*Config).ResourceKeys) == 0 {
+			return nil, fmt.Errorf("resource_keys must be specified when routing_key is %q for traces", cfg.(*Config).RoutingKey)
+		}
+		traceExporter.routingKey = resourceKeysRouting
+		traceExporter.routingResourceKeys = cfg.(*Config).ResourceKeys
 	case traceIDRoutingStr, "":
 	default:
 		return nil, fmt.Errorf("unsupported routing_key: %s", cfg.(*Config).RoutingKey)
@@ -120,7 +127,13 @@ func (e *traceExporterImp) ConsumeTraces(ctx context.Context, td ptrace.Traces) 
 
 	exporterSegregatedTraces := make(exporterTraces)
 	for _, batch := range batches {
-		routingID, err := routingIdentifiersFromTraces(batch, e.routingKey, e.routingAttrs)
+		var routingID map[string]bool
+		var err error
+		if e.routingKey == resourceKeysRouting {
+			routingID, err = e.routingIdentifiersFromResourceKeys(batch)
+		} else {
+			routingID, err = routingIdentifiersFromTraces(batch, e.routingKey, e.routingAttrs)
+		}
 		if err != nil {
 			// Release the consumeWG counts already added for backends collected so far;
 			// otherwise Shutdown's consumeWG.Wait() would hang on the skipped Done() calls.
@@ -401,5 +414,53 @@ func routingIdentifiersFromTraces(td ptrace.Traces, rType routingKey, attrs []st
 		ids[rKey.String()] = true
 	}
 
+	return ids, nil
+}
+
+// routingIdentifiersFromResourceKeys returns, for each resource in td, the value of the first configured key
+// present on that resource. If any resource has none of the keys, the trace ID is added as an identifier.
+// ConsumeTraces passes batches from batchpersignal.SplitTraces, which hold exactly one resource, so a batch
+// yields either its resource key value or its trace ID.
+func (e *traceExporterImp) routingIdentifiersFromResourceKeys(td ptrace.Traces) (map[string]bool, error) {
+	ids := make(map[string]bool)
+	rs := td.ResourceSpans()
+	if rs.Len() == 0 {
+		return nil, errors.New("empty resource spans")
+	}
+
+	ils := rs.At(0).ScopeSpans()
+	if ils.Len() == 0 {
+		return nil, errors.New("empty scope spans")
+	}
+
+	spans := ils.At(0).Spans()
+	if spans.Len() == 0 {
+		return nil, errors.New("empty spans")
+	}
+
+	var missingResourceKey bool
+	for i := 0; i < rs.Len(); i++ {
+		var resourceKeyFound bool
+		rsi := rs.At(i)
+		for _, attrKey := range e.routingResourceKeys {
+			if v, ok := rsi.Resource().Attributes().Get(attrKey); ok {
+				ids[v.AsString()] = true
+				resourceKeyFound = true
+				break
+			}
+		}
+		if !resourceKeyFound {
+			missingResourceKey = true
+		}
+	}
+
+	// Every resource matched one of the keys.
+	if !missingResourceKey {
+		return ids, nil
+	}
+
+	// A resource without any of the keys is routed by trace ID.
+	tid := spans.At(0).TraceID()
+	ids[string(tid[:])] = true
 	return ids, nil
 }
